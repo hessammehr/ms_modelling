@@ -1,0 +1,26 @@
+# Raw .datx acquisitions (local copies of OneDrive originals)
+data/
+
+# Python / build / marimo caches
+__marimo__/
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+
+# Local historical notebooks, notes, and scratch scripts
+notebook.py
+notebook_round*.py
+GOAL*.md
+ckpt_hist.py
+peek.py
+summarise.py
+dev/
+results_dev/
+
+# Keep only the canonical portable .npz weights in results/
+results/*
+!results/npe_factorised.npz
+!results/svi_train.npz
