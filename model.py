@@ -122,7 +122,7 @@ with app.setup(hide_code=True):
         "mz_logits": np.zeros(N_MZ_BINS, dtype=np.float32),
     }
 
-    QUICK_BUDGET_S = 0.025
+    DEFAULT_SVI_STEPS = 100
 
     JIT_CACHE = {}
 
@@ -1467,11 +1467,12 @@ def train_npe(
 
 
 @app.function(hide_code=True)
-def refine_draw(run, draw, globals_fit, *, lr: float = 0.03, budget_s: float = QUICK_BUDGET_S):
-    """Refine one posterior draw's continuous latents under `ms_model` for `budget_s` seconds
+def refine_draw(run, draw, globals_fit, *, steps: int = DEFAULT_SVI_STEPS, lr: float = 0.03):
+    """Refine one posterior draw's continuous latents under `ms_model` for `steps` SVI iterations
     (keeping the network's analyte count and identities fixed; NaN-safe via clipped Adam)."""
     if not len(draw["A"]):
         return draw
+    steps = max(1, int(steps))
     nt = run["Y"].shape[0]
     n_on = len(draw["A"])
     args = dict(
@@ -1483,7 +1484,7 @@ def refine_draw(run, draw, globals_fit, *, lr: float = 0.03, budget_s: float = Q
     )
     model = condition(ms_model, data=globals_fit | {"count": jnp.full((1, 1), n_on)})
     guide = AutoNormal(model, init_scale=0.01)
-    sched = optax.cosine_decay_schedule(lr, 300, alpha=0.1)
+    sched = optax.cosine_decay_schedule(lr, steps, alpha=0.1)
     opt = numpyro.optim.optax_to_numpyro(optax.apply_if_finite(optax.chain(optax.clip_by_global_norm(1e3), optax.adam(sched)), 20))
     svi = SVI(model, guide, opt, Trace_ELBO())
     state0 = svi.init(jax.random.PRNGKey(0), **args)
@@ -1493,11 +1494,6 @@ def refine_draw(run, draw, globals_fit, *, lr: float = 0.03, budget_s: float = Q
     state = SVIState(svi.optim.init(raw), state0.mutable_state, state0.rng_key)
 
     run_steps = jax.jit(lambda s, n: jax.lax.fori_loop(0, n, lambda _, s_: svi.update(s_, **args)[0], s))
-    jax.block_until_ready(run_steps(state, 50))
-    t0 = time.perf_counter()
-    jax.block_until_ready(run_steps(state, 50))
-    dt_50 = time.perf_counter() - t0
-    steps = max(1, int(budget_s / max(dt_50 / 50, 1e-6)))
     final_state = run_steps(state, steps)
 
     @jax.jit
@@ -1513,7 +1509,11 @@ def refine_draw(run, draw, globals_fit, *, lr: float = 0.03, budget_s: float = Q
     o = np.argsort(-A_vis.sum(1))
     mz_ref = CELL_MZ[np.argmax(S_vis[o], -1)]
     noise = {k[len("noise_") :]: globals_fit[k] for k in globals_fit if k.startswith("noise_")}
-    ll_fn = lambda m_: float(HurdleLogNormal(jnp.asarray(m_)[:nt][:, cm_], noise, jnp.asarray(run["clip"])[:nt][:, cm_]).log_prob(jnp.asarray(run["Y"])[:nt][:, cm_]).mean())
+    ll_fn = lambda m_: float(
+        HurdleLogNormal(jnp.asarray(m_)[:nt][:, cm_], noise, jnp.asarray(run["clip"])[:nt][:, cm_])
+        .log_prob(jnp.asarray(run["Y"])[:nt][:, cm_])
+        .mean()
+    )
     raw_ll = ll_fn(draw["A"].T @ draw["S"])
     return draw | {
         "A": A_vis[o],
@@ -1544,9 +1544,9 @@ def intro():
     for a in res["analytes"]:                          # analytes appearing in >= 20% of draws
         print(a["mz"], f"{a['share']:.0%}")
 
-    # Optional +25 ms SVI refinement of a draw using bundled results/svi_train.npz
+    # Optional SVI refinement of a draw using bundled results/svi_train.npz
     globals_fit = load_svi()["globals_fit"]
-    refined = refine_draw(res["binned"], res["draws"][0], globals_fit)
+    refined = refine_draw(res["binned"], res["draws"][0], globals_fit, steps=100)
     ```
 
     - **Library core (above):** `default_asset_path`, `bin_datx`, `HurdleLogNormal`, `SwitchPath`, `ms_model`, `simulate_batch`,
@@ -1737,12 +1737,19 @@ def explorer_controls(HOLDOUT, RUNS, npe_params):
     explorer_run = mo.ui.dropdown(_run_labels, value=next(k for k, n in _run_labels.items() if n == "ZL-09G"), label="Run")
     explorer_n_draws = mo.ui.slider(20, 200, step=20, value=100, show_value=True, label="Posterior draws")
     explorer_scale = mo.ui.radio(["log", "linear"], value="log", label="Abundance axis")
-    explorer_refine = mo.ui.checkbox(value=False, label=f"Refine draw (+{QUICK_BUDGET_S * 1e3:.0f} ms SVI)")
+    explorer_refine = mo.ui.checkbox(value=False, label="Refine draw (SVI)")
+    explorer_svi_steps = mo.ui.number(10, 1000, step=10, value=DEFAULT_SVI_STEPS, label="SVI iterations")
     mo.vstack([
         mo.md("## Interactive posterior explorer"),
-        mo.hstack([explorer_run, explorer_n_draws, explorer_scale, explorer_refine], justify="start", align="end", wrap=True),
+        mo.hstack([explorer_run, explorer_n_draws, explorer_scale, explorer_refine, explorer_svi_steps], justify="start", align="end", wrap=True),
     ])
-    return explorer_n_draws, explorer_refine, explorer_run, explorer_scale
+    return (
+        explorer_n_draws,
+        explorer_refine,
+        explorer_run,
+        explorer_scale,
+        explorer_svi_steps,
+    )
 
 
 @app.cell(hide_code=True)
@@ -1773,6 +1780,7 @@ def explorer_view(
     explorer_run,
     explorer_scale,
     explorer_slider,
+    explorer_svi_steps,
     plt,
     runs,
 ):
@@ -1782,9 +1790,9 @@ def explorer_view(
     _d = _draws[_idx]
     _note_md = ""
     if explorer_refine.value and len(_d["A"]):
-        _d = refine_draw(_r, _d, GLOBALS_FIT, lr=0.03, budget_s=QUICK_BUDGET_S)
+        _d = refine_draw(_r, _d, GLOBALS_FIT, steps=int(explorer_svi_steps.value), lr=0.03)
         _note_md = (
-            f"_+{QUICK_BUDGET_S * 1e3:.0f} ms SVI refinement ({_d['refined_steps']} steps):_ "
+            f"_SVI refinement ({_d['refined_steps']} iterations):_ "
             f"log-likelihood **{_d['raw_loglik']:.3f} → {_d['loglik']:.3f}** nats/cell "
             f"(rigid A@S: {_d['rigid_loglik']:.3f})"
         )
